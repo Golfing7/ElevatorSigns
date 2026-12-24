@@ -11,30 +11,30 @@ import org.bukkit.Location;
 import org.bukkit.material.Openable;
 import org.bukkit.Material;
 import org.bukkit.block.Block;
-import java.util.HashSet;
-import java.util.HashMap;
-import java.util.Iterator;
 import java.util.Map;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.Bukkit;
-import org.bukkit.scheduler.BukkitRunnable;
 import com.golfing8.elevatorsigns.Color;
 import org.bukkit.Sound;
 import org.bukkit.entity.Player;
 import com.golfing8.elevatorsigns.config.annotation.Configurable;
 import com.golfing8.elevatorsigns.config.ConfigManager;
 import java.util.UUID;
-import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.event.Listener;
 
 public abstract class SignHandler implements Listener, CommandExecutor
 {
-    private Plugin plugin;
-    private Set<UUID> recentTries;
+    private final Map<UUID, Long> recentTries = new ConcurrentHashMap<UUID, Long>();
     //Keyed by world,x,y,z of the sign block. Only lives in memory, cleared on restart.
-    private final Map<String, ElevatorLife> elevatorLives = new HashMap<String, ElevatorLife>();
+    private final Map<String, ElevatorLife> elevatorLives = new ConcurrentHashMap<String, ElevatorLife>();
+    private final AtomicLong lastLifeCleanup = new AtomicLong();
     private ConfigManager configManager;
     // two messages (down and up)
     @Configurable(path = "messages.use.", name = "up")
@@ -57,8 +57,10 @@ public abstract class SignHandler implements Listener, CommandExecutor
     protected String invalidSignMessage;
     @Configurable(path = "permissions.", name = "create")
     protected String createPermission;
-    @Configurable(path = "permissions.", name = "use")
-    protected String usePermission;
+    @Configurable(path = "permissions.", name = "use-up")
+    protected String usePermissionUp;
+    @Configurable(path = "permissions.", name = "use-down")
+    protected String usePermissionDown;
     @Configurable(path = "permissions.", name = "reload")
     protected String reloadPermission;
     @Configurable(name = "elevator-line-format")
@@ -112,31 +114,26 @@ public abstract class SignHandler implements Listener, CommandExecutor
         player.sendMessage(Color.c(toInform));
     }
 
-    //Clears the cooldown set every full second.
-    private void runTask() {
-        new BukkitRunnable() {
-            public void run() {
-                SignHandler.this.recentTries.clear();
+    private boolean recentlyTried(UUID uuid, long now) {
+        final AtomicBoolean recentlyTried = new AtomicBoolean();
+        this.recentTries.compute(uuid, (key, lastTry) -> {
+            if (lastTry != null && now - lastTry < 1000L) {
+                recentlyTried.set(true);
+                return lastTry;
             }
-        }.runTaskTimer(this.plugin, 0L, 20L);
-    }
-
-    //Regenerates the lives of the elevators that have been hit, once every full second.
-    private void runLivesTask() {
-        new BukkitRunnable() {
-            public void run() {
-                SignHandler.this.regenerateElevatorLives();
-            }
-        }.runTaskTimer(this.plugin, 0L, 20L);
+            return now;
+        });
+        return recentlyTried.get();
     }
     
+    @EventHandler
+    public void onPlayerQuit(PlayerQuitEvent event) {
+        this.recentTries.remove(event.getPlayer().getUniqueId());
+    }
+
     public SignHandler(Plugin plugin) {
         Bukkit.getServer().getPluginManager().registerEvents(this, plugin);
-        this.plugin = plugin;
-        this.runTask();
-        this.runLivesTask();
         this.configManager = new ConfigManager(this, plugin);
-        this.recentTries = new HashSet<UUID>();
         this.configManager.reloadConfig();
     }
 
@@ -176,11 +173,6 @@ public abstract class SignHandler implements Listener, CommandExecutor
         if (!block.getType().toString().contains("SIGN")) {
             return null;
         }
-        //Clicking too fast?
-        if (this.recentTries.contains(uuid)) {
-            return null;
-        }
-
         Vector signLoc = block.getLocation().add(0.5, 0.5, 0.5).toVector();
 
         Vector playerLoc = from.toVector();
@@ -192,8 +184,11 @@ public abstract class SignHandler implements Listener, CommandExecutor
             return null;
         }
 
-        //Add them to the cooldown set
-        this.recentTries.add(uuid);
+        //Clicking too fast?
+        if (this.recentlyTried(uuid, System.currentTimeMillis())) {
+            return null;
+        }
+
         Sign sign = (Sign)block.getState();
         SignInfo signInfo;
         try {
@@ -372,13 +367,26 @@ public abstract class SignHandler implements Listener, CommandExecutor
         return block.getWorld().getName() + "," + block.getX() + "," + block.getY() + "," + block.getZ();
     }
 
-    /**
-     * Gets the life information for the sign, creating it if it doesn't exist yet.
-     * @param block the sign block.
-     * @return the (never null) life information of the sign.
-     */
-    private ElevatorLife getOrCreateLife(Block block) {
-        return this.elevatorLives.computeIfAbsent(this.lifeKey(block), key -> new ElevatorLife());
+    private long getLifeRegenerationMillis() {
+        return Math.max(1L, this.livesRegenerateSeconds) * 1000L;
+    }
+
+    private void cleanupExpiredElevatorLives(long now) {
+        if (this.elevatorLives.isEmpty()) {
+            return;
+        }
+        long lastCleanup = this.lastLifeCleanup.get();
+        if (now - lastCleanup < 1000L || !this.lastLifeCleanup.compareAndSet(lastCleanup, now)) {
+            return;
+        }
+        final int maxLives = this.getMaxLives();
+        final long regenerationMillis = this.getLifeRegenerationMillis();
+        for (String key : this.elevatorLives.keySet()) {
+            this.elevatorLives.computeIfPresent(key, (ignored, life) -> {
+                life.regenerate(now, maxLives, regenerationMillis);
+                return life.lives >= maxLives ? null : life;
+            });
+        }
     }
 
     /**
@@ -391,29 +399,47 @@ public abstract class SignHandler implements Listener, CommandExecutor
         if (!this.isElevatorSign(block)) {
             return false;
         }
-        ElevatorLife life = this.getOrCreateLife(block);
         long now = System.currentTimeMillis();
-        //The elevator is on a cooldown right now, it can't be hit again until it's back.
-        if (life.blockedUntil > now) {
-            this.msg(player, this.livesCooldownMessage((life.blockedUntil - now) / 1000.0));
-            return true;
+        this.cleanupExpiredElevatorLives(now);
+        final String key = this.lifeKey(block);
+        final int maxLives = this.getMaxLives();
+        final long regenerationMillis = this.getLifeRegenerationMillis();
+        final HitResult result = new HitResult();
+        this.elevatorLives.compute(key, (ignored, life) -> {
+            if (life == null) {
+                life = new ElevatorLife(maxLives);
+            }
+            life.regenerate(now, maxLives, regenerationMillis);
+            if (life.blockedUntil > now) {
+                result.onCooldown = true;
+                result.cooldownSeconds = (life.blockedUntil - now) / 1000.0;
+                return life;
+            }
+            --life.lives;
+            life.lastHit = now;
+            if (life.lives > 0) {
+                result.livesRemaining = life.lives;
+                return life;
+            }
+            if (!this.livesBreakOnEmpty) {
+                life.blockedUntil = now + (this.livesCooldownSeconds * 1000L);
+                result.onCooldown = true;
+                result.cooldownSeconds = this.livesCooldownSeconds;
+                return life;
+            }
+            result.broken = true;
+            return null;
+        });
+        if (result.broken) {
+            this.msg(player, this.livesBrokenMessage);
+            this.breakElevator(block);
         }
-        --life.lives;
-        life.lastHit = now;
-        //Still has lives left.
-        if (life.lives > 0) {
-            this.msg(player, this.livesRemainingMessage(life.lives));
-            return true;
+        else if (result.onCooldown) {
+            this.msg(player, this.livesCooldownMessage(result.cooldownSeconds));
         }
-        //Out of lives. If we don't break, the elevator goes on a cooldown instead.
-        if (!this.livesBreakOnEmpty) {
-            life.blockedUntil = now + (this.livesCooldownSeconds * 1000L);
-            this.msg(player, this.livesCooldownMessage(this.livesCooldownSeconds));
-            return true;
+        else {
+            this.msg(player, this.livesRemainingMessage(result.livesRemaining));
         }
-        this.msg(player, this.livesBrokenMessage);
-        this.elevatorLives.remove(this.lifeKey(block));
-        this.breakElevator(block);
         return true;
     }
 
@@ -427,14 +453,25 @@ public abstract class SignHandler implements Listener, CommandExecutor
         if (!this.isElevatorSign(block)) {
             return false;
         }
-        ElevatorLife life = this.elevatorLives.get(this.lifeKey(block));
-        int lives = (life == null ? this.getMaxLives() : life.lives);
+        long now = System.currentTimeMillis();
+        this.cleanupExpiredElevatorLives(now);
+        final int maxLives = this.getMaxLives();
+        final int[] lives = { maxLives };
+        final long regenerationMillis = this.getLifeRegenerationMillis();
+        this.elevatorLives.compute(this.lifeKey(block), (ignored, life) -> {
+            if (life == null) {
+                return null;
+            }
+            life.regenerate(now, maxLives, regenerationMillis);
+            lives[0] = life.lives;
+            return life.lives >= maxLives ? null : life;
+        });
         //Out of lives, the sign is fair game to break.
-        if (lives <= 0) {
+        if (lives[0] <= 0) {
             return false;
         }
         if (player != null) {
-            this.msg(player, this.livesRemainingMessage(lives));
+            this.msg(player, this.livesRemainingMessage(lives[0]));
         }
         return true;
     }
@@ -445,11 +482,20 @@ public abstract class SignHandler implements Listener, CommandExecutor
      * @return the seconds left, or 0 if the elevator isn't on a cooldown.
      */
     protected double getElevatorCooldownLeft(Block block) {
-        ElevatorLife life = this.elevatorLives.get(this.lifeKey(block));
-        if (life == null) {
-            return 0.0;
-        }
-        return Math.max(0.0, (life.blockedUntil - System.currentTimeMillis()) / 1000.0);
+        long now = System.currentTimeMillis();
+        this.cleanupExpiredElevatorLives(now);
+        final double[] cooldownLeft = { 0.0 };
+        final int maxLives = this.getMaxLives();
+        final long regenerationMillis = this.getLifeRegenerationMillis();
+        this.elevatorLives.computeIfPresent(this.lifeKey(block), (ignored, life) -> {
+            life.regenerate(now, maxLives, regenerationMillis);
+            if (life.blockedUntil > now) {
+                cooldownLeft[0] = (life.blockedUntil - now) / 1000.0;
+                return life;
+            }
+            return life.lives >= maxLives ? null : life;
+        });
+        return cooldownLeft[0];
     }
 
     /**
@@ -463,39 +509,6 @@ public abstract class SignHandler implements Listener, CommandExecutor
         block.setType(Material.AIR);
     }
 
-    /**
-     * Gives lives back to the elevators that have been hit, and brings back the ones on a cooldown.
-     * Called once every second.
-     */
-    private void regenerateElevatorLives() {
-        if (!this.livesEnabled || this.elevatorLives.isEmpty()) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        int maxLives = this.getMaxLives();
-        Iterator<Map.Entry<String, ElevatorLife>> iterator = this.elevatorLives.entrySet().iterator();
-        while (iterator.hasNext()) {
-            ElevatorLife life = iterator.next().getValue();
-            //On a cooldown. It gets all of its lives back once the cooldown is over.
-            if (life.blockedUntil > 0L) {
-                if (now >= life.blockedUntil) {
-                    life.blockedUntil = 0L;
-                    life.lives = maxLives;
-                    life.lastHit = now;
-                }
-                continue;
-            }
-            //At full lives, nothing left to track.
-            if (life.lives >= maxLives) {
-                iterator.remove();
-                continue;
-            }
-            if (now - life.lastHit >= (this.livesRegenerateSeconds * 1000L)) {
-                ++life.lives;
-                life.lastHit = now;
-            }
-        }
-    }
 
     public boolean onCommand(CommandSender sender, Command cmd, String label, String[] args) {
         //No permission to reload
@@ -567,15 +580,43 @@ public abstract class SignHandler implements Listener, CommandExecutor
      * Holds the lives of a single elevator sign. This is only kept in memory, so every elevator
      * goes back to full lives when the server restarts.
      */
-    protected class ElevatorLife
+    protected static class ElevatorLife
     {
-        private int lives;
-        private long lastHit;
-        private long blockedUntil;
+        int lives;
+        long lastHit;
+        long blockedUntil;
 
-        public ElevatorLife() {
-            this.lives = getMaxLives();
+        ElevatorLife(int maxLives) {
+            this.lives = maxLives;
         }
+
+        void regenerate(long now, int maxLives, long regenerationMillis) {
+            if (this.blockedUntil > 0L) {
+                if (now >= this.blockedUntil) {
+                    this.blockedUntil = 0L;
+                    this.lives = maxLives;
+                    this.lastHit = now;
+                }
+                return;
+            }
+            if (this.lives >= maxLives) {
+                return;
+            }
+            long elapsed = now - this.lastHit;
+            if (elapsed >= regenerationMillis) {
+                int regenerated = (int)Math.min((long)(maxLives - this.lives), elapsed / regenerationMillis);
+                this.lives += regenerated;
+                this.lastHit += regenerated * regenerationMillis;
+            }
+        }
+    }
+
+    private static class HitResult
+    {
+        private int livesRemaining;
+        private double cooldownSeconds;
+        private boolean onCooldown;
+        private boolean broken;
     }
 }
  

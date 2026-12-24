@@ -37,44 +37,55 @@ public class ConfigManager
     public void reloadConfig() {
         try {
             this.pluginConfig.load(this.pluginFile);
-            boolean needSave = false;
-            for (Field field : this.mainClass.getClass().getSuperclass().getDeclaredFields()) {
-                Configurable configurable = null;
-                field.setAccessible(true);
-                if (field.isAnnotationPresent(Configurable.class)) {
-                    try {
-                        configurable = field.getAnnotation(Configurable.class);
-                        String name = configurable.name().equals("") ? field.getName() : configurable.name();
-                        String path = (configurable.path().endsWith(".") || configurable.path().length() == 0) ? configurable.path() : (configurable.path() + ".");
-                        if (!this.pluginConfig.contains(path + name)) {
-                            throw new IllegalArgumentException();
-                        }
-                        Object thing = this.pluginConfig.get(path + name);
-                        field.set(this.mainClass, thing);
-                    }
-                    catch (NullPointerException | IllegalAccessException | IllegalArgumentException e2) {
-                        if (configurable == null) {
-                            continue;
-                        }
-                        String name2 = configurable.name().equals("") ? field.getName() : configurable.name();
-                        String path2 = (configurable.path().endsWith(".") || configurable.path().length() == 0) ? configurable.path() : (configurable.path() + ".");
-                        Object value = this.defConfig.get(path2 + name2);
-                        this.pluginConfig.set(path2 + name2, value);
-                        Bukkit.getConsoleSender().sendMessage(Color.c(String.format("[%s] - Error setting " + field.getName() + " due to a config error! (Setting default value: " + value + ")", this.plugin.getName())));
-                        needSave = true;
-                    }
-                }
-            }
-            if (needSave) {
-                this.plugin.saveConfig();
-                this.pluginConfig.save(this.pluginFile);
-                this.reloadConfig();
-            }
         }
-        catch (IOException | InvalidConfigurationException ex5) {
+        catch (IOException | InvalidConfigurationException ex) {
             this.plugin.saveDefaultConfig();
             this.pluginFile = new File(this.plugin.getDataFolder(), "config.yml");
-            this.reloadConfig();
+            try {
+                this.pluginConfig.load(this.pluginFile);
+            }
+            catch (IOException | InvalidConfigurationException retryException) {
+                this.plugin.getLogger().severe("Unable to load config.yml: " + retryException.getMessage());
+                return;
+            }
+        }
+
+        boolean needSave = false;
+        for (Field field : this.mainClass.getClass().getSuperclass().getDeclaredFields()) {
+            if (!field.isAnnotationPresent(Configurable.class)) {
+                continue;
+            }
+            field.setAccessible(true);
+            Configurable configurable = field.getAnnotation(Configurable.class);
+            String name = configurable.name().equals("") ? field.getName() : configurable.name();
+            String path = (configurable.path().endsWith(".") || configurable.path().length() == 0) ? configurable.path() : (configurable.path() + ".");
+            String configPath = path + name;
+            try {
+                if (!this.pluginConfig.contains(configPath)) {
+                    throw new IllegalArgumentException();
+                }
+                field.set(this.mainClass, this.pluginConfig.get(configPath));
+            }
+            catch (NullPointerException | IllegalAccessException | IllegalArgumentException e) {
+                Object value = this.defConfig.get(configPath);
+                try {
+                    field.set(this.mainClass, value);
+                }
+                catch (IllegalAccessException | IllegalArgumentException ignored) {}
+                if (value != null) {
+                    this.pluginConfig.set(configPath, value);
+                    needSave = true;
+                }
+                Bukkit.getConsoleSender().sendMessage(Color.c(String.format("[%s] - Error setting " + field.getName() + " due to a config error! (Setting default value: " + value + ")", this.plugin.getName())));
+            }
+        }
+        if (needSave) {
+            try {
+                this.pluginConfig.save(this.pluginFile);
+            }
+            catch (IOException ex) {
+                this.plugin.getLogger().severe("Unable to save config.yml: " + ex.getMessage());
+            }
         }
     }
 }

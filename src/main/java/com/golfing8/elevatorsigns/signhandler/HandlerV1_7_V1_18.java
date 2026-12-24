@@ -15,9 +15,15 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.block.Action;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.plugin.Plugin;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
+import org.bukkit.Bukkit;
 
 public class HandlerV1_7_V1_18 extends SignHandler
 {
+    private static final AtomicBoolean FOLIA_TELEPORT_WARNING_LOGGED = new AtomicBoolean();
     public HandlerV1_7_V1_18(Plugin plugin) {
         super(plugin);
     }
@@ -38,7 +44,8 @@ public class HandlerV1_7_V1_18 extends SignHandler
             return;
         }
 
-        if (!this.checkPermission(player, this.usePermission)) {
+        String usePermission = signInfo.getDirection() == Direction.DOWN ? this.usePermissionDown : this.usePermissionUp;
+        if (!this.checkPermission(player, usePermission)) {
             this.msg(e.getPlayer(), this.noPermissionUseMessage);
             return;
         }
@@ -60,13 +67,36 @@ public class HandlerV1_7_V1_18 extends SignHandler
 
         toTeleportTo.setYaw(player.getLocation().getYaw());
         toTeleportTo.setPitch(player.getLocation().getPitch());
-        player.teleport(toTeleportTo);
+        if (!this.teleport(player, toTeleportTo)) {
+            return;
+        }
         if(signInfo.getDirection() == Direction.DOWN){
             this.msg(player, this.useMessageDown);
         }else{
             this.msg(player, this.useMessageUp);
         }
         this.sendSound(player, this.onUseSound);
+    }
+
+    private boolean teleport(Player player, Location destination) {
+        try {
+            Method teleportAsync = player.getClass().getMethod("teleportAsync", Location.class);
+            teleportAsync.invoke(player, destination);
+            return true;
+        }
+        catch (NoSuchMethodException exception) {
+            if (Bukkit.getName().equalsIgnoreCase("Folia")) {
+                if (FOLIA_TELEPORT_WARNING_LOGGED.compareAndSet(false, true)) {
+                    Bukkit.getLogger().severe("[ElevatorSigns] This Folia build does not expose teleportAsync; refusing an unsafe synchronous cross-region teleport.");
+                }
+                return false;
+            }
+            return player.teleport(destination);
+        }
+        catch (IllegalAccessException | InvocationTargetException exception) {
+            Bukkit.getLogger().log(Level.SEVERE, "[ElevatorSigns] Could not start the elevator teleport.", exception);
+            return false;
+        }
     }
 
     @EventHandler
